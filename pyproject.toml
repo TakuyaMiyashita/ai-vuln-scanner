@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vulnverify"
+description = "LLMが候補を挙げ、実行して証明できたものだけを脆弱性として報告するスキャナ"
+readme = "README.md"
+requires-python = ">=3.11"  # tomllib
+dependencies = []
+dynamic = ["version"]
+
+[project.scripts]
+vulnverify = "vulnverify.cli:main"
+
+[tool.setuptools]
+packages = ["vulnverify", "vulnverify.lint"]
+
+[tool.setuptools.dynamic]
+version = { attr = "vulnverify.__version__" }
