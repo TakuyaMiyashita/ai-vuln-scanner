@@ -1,5 +1,7 @@
 """判定の決定表、ペイロード、オラクルの単体テスト。隔離もLLMも使わない。"""
+import posixpath
 import unittest
+from urllib.parse import unquote
 
 from vulnverify import payloads, verify
 from vulnverify.payloads import Nonce
@@ -77,6 +79,17 @@ class VerdictTest(unittest.TestCase):
         # 2回目で発火しなければフレーキー。REPRODUCED にしない
         self.assert_verdict(("INCONCLUSIVE", "E_FLAKY", None), fired=True, repeat_agreed=False)
 
+    def test_existence_alone_is_medium(self):
+        self.assert_verdict(("REPRODUCED", None, "medium"),
+                            fired=True, existence_only=True, neutral_sink_payload=True)
+
+    def test_environment_gap_is_not_read_as_not_reproduced(self):
+        self.assert_verdict(("INCONCLUSIVE", "E_ENV_DATA", None),
+                            env_gap=True, control_sink_reached=True)
+        # 発火したなら、足りないものがあっても再現は再現
+        self.assert_verdict(("REPRODUCED", None, "strong"),
+                            env_gap=True, fired=True, neutral_sink_payload=True)
+
     def test_every_status_has_a_disclaimer(self):
         for status in ("REPRODUCED", "NOT_REPRODUCED", "INCONCLUSIVE", "SKIPPED", "UNVERIFIED"):
             self.assertIn(status, verify.DISCLAIMER)
@@ -140,8 +153,24 @@ class PayloadTest(unittest.TestCase):
             with self.subTest(variant.name):
                 self.assertIn("vv-secret.txt", variant.payload)
         names = {v.name for v in payloads.variants("path", "python", self.nonce)}
-        self.assertEqual(names, {"depth1", "depth2", "depth3", "dotdot_slash", "urlencoded",
-                                 "absolute"})
+        self.assertEqual(names, {"depth1", "depth2", "depth3", "deep", "dotdot_slash",
+                                 "urlencoded", "absolute"})
+
+    def test_deep_path_variants_reach_the_secret_from_any_directory(self):
+        """対象のディレクトリの深さが分からなくても届く。守られたルートの中には置かない。"""
+        secret = f"{payloads.OUTSIDE_DIR}/{payloads.SECRET_FILE_NAME}"
+        self.assertFalse(secret.startswith("/work"))
+        variants = {v.name: v.payload for v in payloads.variants("path", "python", self.nonce)}
+        reached = {
+            "deep": variants["deep"],
+            "dotdot_slash": variants["dotdot_slash"].replace("../", ""),
+            "urlencoded": unquote(variants["urlencoded"]),
+        }
+        for base in ("/work", "/work/data", "/work/a/b/c", "/srv/www"):
+            for name, payload in reached.items():
+                with self.subTest((base, name)):
+                    self.assertEqual(posixpath.normpath(f"{base}/{payload}"), secret)
+            self.assertEqual(posixpath.join(base, variants["absolute"]), secret)
 
     def test_ssrf_variants_need_the_port(self):
         for variant in payloads.variants("ssrf", "python", self.nonce):
@@ -288,6 +317,11 @@ class PromptTest(unittest.TestCase):
         self.assertIn("E_POC_LINT", text)
         self.assertIn("harness (3行目): だめ", text)
         self.assertIn("stderr の末尾", text)
+
+    def test_feedback_says_how_to_fix_the_call(self):
+        self.assertIn("harness.invoke(client.post",
+                      verify.feedback_text("E_TARGET_NOT_INVOKED", [], ""))
+        self.assertIn("base64", verify.feedback_text("E_SINK_NOT_REACHED", [], ""))
 
 
 if __name__ == "__main__":

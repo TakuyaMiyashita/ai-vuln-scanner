@@ -10,7 +10,7 @@ HARNESS_MODULES = frozenset({"harness", "vulnverify_harness"})
 HARNESS_API = frozenset({"target", "payload", "benign", "invoke", "fixture"})
 
 # オラクルの観測先を指す固定の名前。値(ノンス)は実行ごとに変わるので引数で受け取る
-CANARY_MARKERS = ("CANARY_DIR", "vv-canary", "__vv_secret", "<vv-x")
+CANARY_MARKERS = ("CANARY_DIR", "vv-canary", "__vv_secret", "vv-secret", "vv-outside", "<vv-x")
 
 
 @dataclass(frozen=True)

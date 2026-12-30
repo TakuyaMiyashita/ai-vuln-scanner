@@ -103,7 +103,8 @@ def _etc_files(tmp: Path) -> list[str]:
 
 
 def bwrap_args(bwrap: str, work_host: Path, etc_dir: Path,
-               env_extra: dict[str, str] | None = None) -> list[str]:
+               env_extra: dict[str, str] | None = None,
+               binds: dict[str, Path] | None = None) -> list[str]:
     """隔離の形を組み立てる。ここだけを見れば、何が見えて何が見えないかが分かる。"""
     env = {
         "PATH": _PATH,
@@ -130,9 +131,10 @@ def bwrap_args(bwrap: str, work_host: Path, etc_dir: Path,
         "--tmpfs", "/tmp",
         "--dir", "/work",
         "--bind", str(work_host), "/work",
-        "--chdir", "/work",
-        "--clearenv",
     ]
+    for guest, host in (binds or {}).items():
+        args += ["--bind", str(host), guest]
+    args += ["--chdir", "/work", "--clearenv"]
     for key, value in env.items():
         args += ["--setenv", key, value]
     return args
@@ -163,12 +165,16 @@ def _read(path: Path) -> tuple[str, bool]:
 
 
 def run(isolation: Isolation, work_host: Path, argv: list[str], *, timeout: float,
-        env_extra: dict[str, str] | None = None) -> RunResult:
-    """work_host を /work として見せ、その中で argv を実行する。"""
+        env_extra: dict[str, str] | None = None,
+        binds: dict[str, Path] | None = None) -> RunResult:
+    """work_host を /work として見せ、その中で argv を実行する。
+
+    binds は、/work のほかに書き込み可能で見せるもの(隔離の中のパス → ホスト側)。
+    """
     with tempfile.TemporaryDirectory(prefix="vulnverify-sb-") as tmp:
         out_path, err_path = Path(tmp) / "out", Path(tmp) / "err"
         args = _limits(isolation.prlimit) + bwrap_args(
-            isolation.bwrap, work_host, Path(tmp) / "etc", env_extra) + list(argv)
+            isolation.bwrap, work_host, Path(tmp) / "etc", env_extra, binds) + list(argv)
         t0 = time.monotonic()
         with open(out_path, "wb") as out, open(err_path, "wb") as err:
             # 新しいセッションで起動し、タイムアウト時にプロセスグループごと止める

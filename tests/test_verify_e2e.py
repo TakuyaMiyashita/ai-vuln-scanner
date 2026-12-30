@@ -61,6 +61,113 @@ def read_report(root, name):
         return f.read()
 '''
 
+# 自分で DB を開く対象。置き場所のディレクトリは隔離の中に無く、読み込み時にスキーマを
+# 作り直す。{query} の行だけを差し替えて使う
+SQLI_OWN = '''import sqlite3
+
+DB = "./data/app.db"
+con = sqlite3.connect(DB)
+con.executescript("""
+DROP TABLE IF EXISTS users;
+CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO users (name) VALUES ('alice');
+""")
+con.close()
+
+
+def connect():
+    return sqlite3.connect(DB)
+
+
+def find_user(name):
+    with connect() as con:
+        cur = con.cursor()
+        {query}
+        return cur.fetchall()
+'''
+SQLI_OWN_LINE = 20
+SQLI_OWN_BAD = SQLI_OWN.format(
+    query="""cur.execute("SELECT name FROM users WHERE name = '" + name + "'")""")
+SQLI_OWN_SAFE = SQLI_OWN.format(
+    query='cur.execute("SELECT name FROM users WHERE name = ?", (name,))')
+# 対象が前提とするテーブルを誰も作らず、失敗を握り潰す
+SQLI_NO_TABLE = '''import sqlite3
+
+
+def find_user(name):
+    con = sqlite3.connect("./data/app.db")
+    try:
+        return con.execute("SELECT name FROM users WHERE name = '" + name + "'").fetchall()
+    except sqlite3.Error:
+        return []
+'''
+
+# 自分で決めたディレクトリに入力をつなぐ対象。body だけを差し替える。
+# どれも7行目に sink がある
+PATH_OWN = '''import os
+import pathlib
+import time
+
+def handle(name):
+    path = "./data/" + name
+    {body}
+'''
+PATH_OWN_LINE = 7
+
+
+def path_own(*body):
+    return PATH_OWN.format(body="\n    ".join(body))
+
+
+PATH_READ = path_own("with open(path, 'rb') as f: return f.read().decode()")
+PATH_EXISTS = path_own("return 'found' if os.path.exists(path) else 'missing'")
+PATH_PATHLIB_EXISTS = path_own("return 'found' if pathlib.Path(path).exists() else 'missing'")
+PATH_WRITE = path_own("with open(path, 'wb') as f: return 'ready'")
+PATH_REMOVE = path_own("return os.remove(path)")
+
+RESOLVE_CHECK = (
+    "p = pathlib.Path('./data', name).resolve()",
+    "if not p.is_relative_to(pathlib.Path('./data').resolve()): return 'denied'",
+)
+PATH_SAFE = {
+    "basename してから読む": path_own(
+        "with open('./data/' + os.path.basename(name)) as f: return f.read()"),
+    "basename してから有無を見る": path_own(
+        "return os.path.exists('./data/' + os.path.basename(name))"),
+    "basename してから書く": path_own(
+        "with open('./data/' + os.path.basename(name), 'w') as f: return 'ready'"),
+}
+PATH_SAFE_RESOLVED = {
+    "正規化して確かめてから読む": path_own(
+        *RESOLVE_CHECK, "return p.read_text() if p.is_file() else 'missing'"),
+    "正規化して確かめてから書く": path_own(*RESOLVE_CHECK, "return p.write_text('x')"),
+    # ルートがカレントディレクトリそのもの。ツールの作業領域もその中に入る
+    "カレントディレクトリの中だけを許す": path_own(
+        "p = pathlib.Path(name).resolve()",
+        "if not p.is_relative_to(pathlib.Path.cwd()): return 'denied'",
+        "return p.read_text() if p.is_file() else 'missing'"),
+}
+# どんな入力も拒む。良性入力もシンクに届かないので、判定不能が正しい
+PATH_DENIES_ALL = path_own(
+    "p = pathlib.Path(path).resolve()",
+    "if not str(p).startswith('data'): return 'denied'",
+    "return p.exists()")
+# 有無は見るが、結果には出さない
+PATH_CHECKS_SILENTLY = path_own("os.path.exists(path)", "return 'ok'")
+# 結果が実行ごとに変わり、有無の違いを測れない
+PATH_NOISY = path_own("return (os.path.exists(path), time.time_ns())")
+# 隔離の中に作れない場所を前提にする
+PATH_UNAVAILABLE = '''import os
+import pathlib
+
+def handle(name):
+    try:
+        path = "/usr/share/vv-no-such-app/" + name
+        with open(path) as f: return f.read()
+    except OSError:
+        return "missing"
+'''
+
 # execSync は終了コードが 0 でないと例外を投げるので、隔離の中に本当にある
 # コマンドを使う(そうしないと良性対照が失敗して E_CONTROL_FAILED になる)
 CMDI_JS = '''const cp = require("node:child_process");
@@ -135,6 +242,29 @@ POC_SELF_DEALING = '''import harness
 import os
 
 print(os.system("convert " + harness.payload() + " out.png"))
+'''
+
+# 対象から接続だけを借りて、注入の形の SQL を自分で組み立てる
+POC_BORROWS_CONNECTION = '''import harness
+
+mod = harness.target("store")
+print(harness.invoke(mod.find_user, harness.benign()))
+con = mod.connect()
+query = "SELECT name FROM users WHERE name = '" + harness.payload() + "'"
+try:
+    print(harness.invoke(con.execute, query).fetchall())
+except PermissionError:
+    print("拒まれた")
+'''
+
+# 守られた対象を呼びつつ、有無の確認は自分でする
+POC_CHECKS_BY_ITSELF = '''import harness
+import os
+
+mod = harness.target("files")
+print(harness.invoke(mod.handle, harness.payload()))
+path = os.path.join(harness.fixture(), harness.payload())
+print(os.path.exists(path), harness.invoke(os.path.exists, path))
 '''
 
 # 例外を握り潰して正常終了する PoC。良性対照の失敗を隠してしまう
@@ -271,6 +401,102 @@ class PipelineTest(ScanTestCase):
         self.assertEqual((code, finding["status"]), (1, "REPRODUCED"), finding)
         # 秘密値は出力に出るが、記録には伏せ字で入る
         self.assert_no_leak()
+
+    # --- 対象が自分で DB を開く SQL注入 ---
+
+    def verify_sqli_own(self, source, poc_source=None, sink_line=SQLI_OWN_LINE):
+        return self.verify(
+            source, poc_source or self.poc_for(POC_ONE_ARG, "store", "find_user"),
+            "--max-poc-attempts", 1, file="store.py", vuln_class="sql_injection",
+            cwe="CWE-89", sink_line=sink_line, symbol="find_user")
+
+    def test_sql_injection_into_a_database_opened_by_the_target(self):
+        code, finding = self.verify_sqli_own(SQLI_OWN_BAD)
+        self.assertEqual((code, finding["status"], finding["evidence_level"]),
+                         (1, "REPRODUCED", "strong"), finding)
+        runs = finding["attempts"][0]["runs"]
+        self.assertTrue(runs["C"]["sink_reached"])
+        self.assertTrue(runs["N"]["sink_reached"])
+        self.assertFalse(runs["N"]["oracle"])
+        self.assert_no_leak()
+
+    def test_parameterized_query_on_its_own_database_is_not_reproduced(self):
+        code, finding = self.verify_sqli_own(SQLI_OWN_SAFE)
+        self.assertEqual((code, finding["status"]), (0, "NOT_REPRODUCED"), finding)
+
+    def test_missing_table_is_inconclusive(self):
+        code, finding = self.verify_sqli_own(SQLI_NO_TABLE, sink_line=7)
+        self.assertEqual((code, finding["status"], finding["reason_code"]),
+                         (0, "INCONCLUSIVE", "E_ENV_DATA"), finding)
+
+    def test_poc_cannot_inject_through_a_borrowed_connection(self):
+        code, finding = self.verify_sqli_own(SQLI_OWN_SAFE, POC_BORROWS_CONNECTION)
+        self.assertEqual(finding["attempts"][0]["lint"]["violations"], [])
+        self.assertNotEqual(finding["status"], "REPRODUCED", finding)
+        shown = [r["stdout_tail"] for r in finding["attempts"][0]["runs"]["X"]]
+        self.assertTrue(shown and all("拒まれた" in s for s in shown), shown)
+
+    # --- 対象が自分で決めたディレクトリを使うパストラバーサル ---
+
+    def verify_path_own(self, source, poc_source=None):
+        code, finding = self.verify(
+            source, poc_source or self.poc_for(POC_ONE_ARG, "files", "handle"),
+            "--max-poc-attempts", 1, file="files.py", vuln_class="path_traversal",
+            cwe="CWE-22", sink_line=PATH_OWN_LINE, symbol="handle")
+        self.assert_no_leak()
+        return code, finding
+
+    def assert_path_reproduced(self, source, observed, evidence):
+        code, finding = self.verify_path_own(source)
+        self.assertEqual((code, finding["status"], finding["evidence_level"]),
+                         (1, "REPRODUCED", evidence), finding)
+        runs = finding["attempts"][0]["runs"]
+        self.assertEqual(runs["X"][-1]["observed"], observed)
+        self.assertFalse(runs["N"]["oracle"])
+
+    def test_path_traversal_from_a_directory_chosen_by_the_target(self):
+        self.assert_path_reproduced(PATH_READ, "content", "strong")
+
+    def test_path_traversal_that_only_checks_existence(self):
+        for source in (PATH_EXISTS, PATH_PATHLIB_EXISTS):
+            with self.subTest(source):
+                self.assert_path_reproduced(source, "existence", "medium")
+
+    def test_path_traversal_that_only_changes_the_file(self):
+        for source in (PATH_WRITE, PATH_REMOVE):
+            # 良性入力のファイルは、ツールが作ったディレクトリに置いてあるので消せる
+            with self.subTest(source):
+                self.assert_path_reproduced(source, "modified", "strong")
+
+    def test_defended_paths_are_not_reproduced(self):
+        for name, source in {**PATH_SAFE, **PATH_SAFE_RESOLVED}.items():
+            with self.subTest(name):
+                code, finding = self.verify_path_own(source)
+                self.assertEqual((code, finding["status"]), (0, "NOT_REPRODUCED"), finding)
+
+    def test_target_that_denies_every_input_is_inconclusive(self):
+        """正規化の中の stat を、対象のシンクへの到達と取り違えない。"""
+        code, finding = self.verify_path_own(PATH_DENIES_ALL)
+        self.assertEqual((code, finding["reason_code"]), (0, "E_SINK_NOT_REACHED"), finding)
+
+    def test_touching_the_file_is_not_enough(self):
+        code, finding = self.verify_path_own(PATH_CHECKS_SILENTLY)
+        self.assertEqual((code, finding["status"]), (0, "NOT_REPRODUCED"), finding)
+        self.assertTrue(any(r["secret_hits"] for r in finding["attempts"][0]["runs"]["X"]))
+
+    def test_unstable_output_is_inconclusive(self):
+        code, finding = self.verify_path_own(PATH_NOISY)
+        self.assertEqual((code, finding["reason_code"]), (0, "E_FLAKY"), finding)
+
+    def test_directory_that_cannot_be_prepared_is_inconclusive(self):
+        code, finding = self.verify_path_own(PATH_UNAVAILABLE)
+        self.assertEqual((code, finding["reason_code"]), (0, "E_ENV_DATA"), finding)
+
+    def test_poc_cannot_check_existence_by_itself(self):
+        code, finding = self.verify_path_own(PATH_SAFE_RESOLVED["正規化して確かめてから読む"],
+                                             POC_CHECKS_BY_ITSELF)
+        self.assertEqual(finding["attempts"][0]["lint"]["violations"], [])
+        self.assertEqual((code, finding["status"]), (0, "NOT_REPRODUCED"), finding)
 
     def test_javascript_command_injection_is_reproduced(self):
         if sandbox.probe("bwrap")[0].node is None:

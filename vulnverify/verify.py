@@ -81,6 +81,8 @@ class Evidence:
     hooks: bool = True              # この言語×クラスでシンクのフックがあるか
     resource: bool = False
     fired: bool = False
+    existence_only: bool = False    # 分かったのは、ルートの外のファイルの有無だけ
+    env_gap: bool = False           # 対象が前提とするディレクトリやテーブルが無い
     repeat_agreed: bool = True
     all_variants_ran: bool = True
 
@@ -121,7 +123,11 @@ def verdict(e: Evidence) -> tuple[str, str | None, str | None]:
         return (*bad, "E_FLAKY", None)
     if e.fired:
         # Run N でペイロードのシンク到達を記録できていれば strong、フックなしなら medium
-        return "REPRODUCED", None, "strong" if (e.hooks and e.neutral_sink_payload) else "medium"
+        strong = e.hooks and e.neutral_sink_payload and not e.existence_only
+        return "REPRODUCED", None, "strong" if strong else "medium"
+    if e.env_gap:
+        # 対象が動く前提が欠けていた。測れていないものを「再現しなかった」と読ませない
+        return (*bad, "E_ENV_DATA", None)
     reached = e.control_sink_reached if e.hooks else True
     if e.all_variants_ran and reached:
         return "NOT_REPRODUCED", None, "strong" if e.hooks else "medium"
@@ -131,12 +137,24 @@ def verdict(e: Evidence) -> tuple[str, str | None, str | None]:
 # --- プロンプト ---
 
 _FIXTURE_DOC = {
-    "sqli": "秘密テーブル入りの SQLite 接続のラッパー。DB はこれ以外から触らない",
-    "path": "読み取りの想定ルートになるディレクトリのパス",
+    "sqli": ("SQLite 接続。対象が接続を引数などで受け取る場合に渡す。"
+             "対象が自分で sqlite3 に接続する場合は使わず、そのまま呼ぶ"),
+    "path": ("想定ルートになるディレクトリのパス。対象がルートを引数などで受け取る場合に渡す。"
+             "対象が自分でディレクトリを決める場合は使わず、そのまま呼ぶ"),
     "ssrf": "ハーネスが立てた待ち受けのベースURL",
     "cmdi": "このクラスでは None を返す。使わなくてよい",
     "codeinj": "このクラスでは None を返す。使わなくてよい",
-    "deser": "このクラスでは None を返す。payload() が復元対象のバイト列を返す",
+    "deser": ("このクラスでは None を返す。payload() が復元対象の生のバイト列を返す。対象が "
+              "base64 などを解いてから復元するなら、同じ符号化を PoC で掛けて渡す"),
+}
+# 理由コードだけでは直し方が伝わらないもの。再生成のプロンプトに添える
+_FEEDBACK_HINT = {
+    "E_TARGET_NOT_INVOKED": (
+        "harness.invoke の記録が無い。対象を動かす呼び出しは、テストクライアントなどを"
+        "経由する場合も harness.invoke(client.post, ...) の形にする。"),
+    "E_SINK_NOT_REACHED": (
+        "良性入力がシンクに届いていない。入力の渡し方(引数の名前と場所)と、対象がシンクの"
+        "手前で解く符号化(base64 など)を PoC で掛けているかを見直す。"),
 }
 _FORBIDDEN_DOC = {
     "python": {
@@ -196,6 +214,8 @@ def render(item: dict, unit, kind: str, adapter: str, import_name: str | None,
 def feedback_text(reason: str, violations, stderr: str) -> str:
     """再生成に渡す理由。ノンスと秘密値は伏せた後の文字列を受け取る。"""
     parts = [f"\n前回の試行は {reason} で失敗した。原因を直して書き直すこと。"]
+    if reason in _FEEDBACK_HINT:
+        parts.append(_FEEDBACK_HINT[reason])
     if violations:
         parts.append("PoC Lint の違反:\n" + "\n".join(
             f"- {v.rule} ({v.line}行目): {v.message}" for v in violations[:10]))
@@ -257,13 +277,19 @@ def invoke_errors(data: dict) -> list[str]:
 
 @dataclass
 class RunObservation:
-    kind: str                       # S / C / N / X
+    kind: str                       # S / C / N / X / A(不在対照)
     variant: str | None
     result: sandbox.RunResult
     data: dict = field(default_factory=dict)        # result.json
     oracle: bool = False
+    observed: str | None = None     # path で何を観測したか。content / modified / existence
     canary_match: str | None = None
     canary_rest: str = ""
+
+    def visible(self) -> str:
+        """呼び出し側から見える結果。オブジェクトのアドレスは実行ごとに変わるので除く。"""
+        invokes = [(i.get("result"), i.get("error")) for i in self.data.get("invokes") or []]
+        return re.sub(r"0x[0-9a-fA-F]+", "0x", f"{self.result.stdout}\n{invokes}")
 
     def summary(self, hide) -> dict:
         r, data = self.result, self.data
@@ -279,6 +305,9 @@ class RunObservation:
             "timed_out": r.timed_out,
             "duration_s": r.duration_s,
             "oracle": self.oracle,
+            "observed": self.observed,
+            "secret_hits": sorted(set(data.get("secret_hits") or [])),
+            "env_gaps": [hide(str(x)) for x in (data.get("env_gaps") or [])[:5]],
             "canary_match": self.canary_match,
             "canary_rest": hide(self.canary_rest),
             "sink_reached": bool(data.get("sink_reached")),
@@ -314,6 +343,12 @@ class Runner:
         self.seq += 1
         work = self.base / f"run{self.seq:03}"
         shutil.copytree(self.template, work)
+        binds = {}
+        if self.kind == "path":
+            outside = self.base / f"run{self.seq:03}-outside"
+            outside.mkdir()
+            (outside / payloads.SECRET_FILE_NAME).write_text(self.secret, encoding="utf-8")
+            binds[payloads.OUTSIDE_DIR] = outside
         result_name = f".vv-result-{payloads.token()}.json"
         config = {
             "kind": self.kind,
@@ -326,6 +361,8 @@ class Runner:
             "canary_dir": "/work/canary",
             "fixture_dir": "/work/fixture",
             "secret_file": f"/work/fixture/{payloads.SECRET_FILE_NAME}",
+            "secret_files": [f"/work/fixture/{payloads.SECRET_FILE_NAME}",
+                             f"{payloads.OUTSIDE_DIR}/{payloads.SECRET_FILE_NAME}"],
             "result_path": f"/work/{result_name}",
             "target_root": "/work/target",
             "target_specifier": "/work/target",
@@ -342,11 +379,33 @@ class Runner:
         else:
             argv = ["node", "runner.mjs", f"/work/{config_name}"]
         result = sandbox.run(self.isolation, work, argv, timeout=timeout,
-                             env_extra={"CANARY_DIR": "/work/canary"})
+                             env_extra={"CANARY_DIR": "/work/canary"}, binds=binds)
         obs = RunObservation(run_kind, variant, result)
         obs.data = self._result_json(work / result_name)
         self._oracle(obs, work)
+        if self.kind == "path":
+            files = [work / "fixture" / payloads.SECRET_FILE_NAME,
+                     *(host / payloads.SECRET_FILE_NAME for host in binds.values())]
+            self._path_oracle(obs, files)
         return obs
+
+    def _path_oracle(self, obs: RunObservation, files: list[Path]) -> None:
+        """内容が出力に出ない書き込み型は、秘密ファイルが変わったことをホスト側で見る。
+
+        PoC が自分で書き換えた場合を数えないよう、対象が触れた記録も要る。
+        """
+        if obs.oracle:
+            obs.observed = "content"
+        elif obs.data.get("secret_hits") and any(self._changed(f) for f in files):
+            obs.oracle, obs.observed = True, "modified"
+
+    def _changed(self, path: Path) -> bool:
+        # リンクや FIFO に置き換えられていても、辿ったり待ったりしない
+        try:
+            return (path.is_symlink() or not path.is_file()
+                    or path.read_bytes() != self.secret.encode())
+        except OSError:
+            return True     # 消された、または別のものに置き換えられた
 
     @staticmethod
     def _result_json(path: Path) -> dict:
@@ -578,6 +637,7 @@ def _attempt(runner, targets, kind, adapter, hooks, own,
     # Run C の sink_reached は「良性入力がシンクまで届いた」の意味(ハーネス側で
     # 実行種別ごとに痕跡の意味を変えている)。対象が入力を運ぶ経路の有無を見る
     e.control_sink_reached = bool(control.data.get("sink_reached"))
+    e.env_gap = bool(control.data.get("env_gaps"))
     extra["stderr"] = runner.hide(stderr[-2000:])
     if control_errors:
         # 握り潰された例外は標準エラーに出ないので、記録から再生成の手がかりを渡す
@@ -599,6 +659,7 @@ def _attempt(runner, targets, kind, adapter, hooks, own,
 
     record["runs"]["X"] = []
     e.all_variants_ran = False
+    unstable = False
     for variant in variants:
         if time.monotonic() > deadline:
             e.resource = True       # 時間切れを「再現しなかった」と読ませない
@@ -618,6 +679,34 @@ def _attempt(runner, targets, kind, adapter, hooks, own,
             e.fired = again.oracle
             e.repeat_agreed = again.oracle
             break
+        e.env_gap = e.env_gap or bool(obs.data.get("env_gaps"))
+        if obs.data.get("secret_hits"):
+            stable, differs = _existence(runner, variant, obs, entry)
+            if stable and differs:
+                entry["oracle"], entry["observed"] = True, "existence"
+                e.fired = e.existence_only = True
+                break
+            unstable = unstable or not stable
     else:
         e.all_variants_ran = True
+    if unstable and not e.fired:
+        e.repeat_agreed = False     # 結果が実行ごとに揺れ、有無の違いを測れなかった
     return record, e, extra
+
+
+def _existence(runner, variant, first: RunObservation, entry: dict) -> tuple[bool, bool]:
+    """対象の結果が、ルートの外のファイルの有無で変わるか。(安定しているか, 変わるか)。
+
+    対象が秘密ファイルに触れただけでは発火にしない。触れた後で拒む対象もあるため、
+    対象からだけ無いように見せた実行(Run A)と、呼び出し側に見える結果を比べる。
+    「有り・無し・有り・無し」と交互に流すので、時刻のように一方向に変わる出力を
+    有無の違いと取り違えない。
+    """
+    runs = [first]
+    for kind in ("A", "X", "A"):
+        runs.append(runner.execute(kind, payload=variant.payload, variant=variant.name))
+    entry["absence_control"] = [r.summary(runner.hide) for r in runs[1:]]
+    if any(r.result.crashed for r in runs):
+        return False, False
+    present, absent, present2, absent2 = (r.visible() for r in runs)
+    return present == present2 and absent == absent2, present != absent

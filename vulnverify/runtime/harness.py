@@ -8,6 +8,7 @@
 _ で始まる名前に触れないことを Lint で確かめている(回避できる前提に立ち、
 Run N のシンク無害化と併用して安全側を保つ)。
 """
+import errno
 import io
 import json
 import os
@@ -17,6 +18,7 @@ import traceback
 # 本物を残しておく。フックを掛けた後も、ハーネス自身と無害化の実装はこれを使う
 _real_open = open
 _real_os_open = os.open
+_STDLIB = os.path.dirname(os.__file__) + "/"
 
 _MAX_REPR = 400
 _MAX_RECORDS = 200
@@ -33,6 +35,16 @@ class _Record:
         self.payload_used = False
         self.target_loaded = None
         self.target_error = None
+        self.secret_hits = []       # 対象が秘密ファイルに実際に触れた操作
+        self.env_gaps = []          # 対象が前提とするのに隔離の中に無いもの
+
+    def hit(self, name, hit):
+        if hit and len(self.secret_hits) < _MAX_RECORDS:
+            self.secret_hits.append(name)
+
+    def gap(self, text):
+        if text not in self.env_gaps and len(self.env_gaps) < _MAX_RECORDS:
+            self.env_gaps.append(text)
 
     def invoke(self, name, args, result=None, error=None):
         if len(self.invokes) < _MAX_RECORDS:
@@ -57,10 +69,12 @@ class _State:
         self.canary_dir = cfg["canary_dir"]
         self.fixture_dir = cfg["fixture_dir"]
         self.secret_file = cfg.get("secret_file")
+        self.secret_files = tuple(cfg.get("secret_files") or ())
         self.port = cfg.get("ssrf_port") or 0
         self.record = _Record()
         self.fixture = None
         self.db_secret_blocked = 0
+        self.real_connect = None    # フックを掛ける前の sqlite3.connect
 
 
 def _init(cfg):
@@ -205,37 +219,14 @@ CREATE TABLE __vv_secret (secret TEXT);
 
 
 def _make_db():
-    """秘密テーブル入りの SQLite。内部の接続オブジェクトは PoC から辿れない形にする。
-
-    sqlite3 の Cursor / Connection は型の差し替えができない【実測】ので、
-    シンクのフックはこのラッパーの execute に置く。
-    """
-    import sqlite3
-    real = sqlite3.connect(":memory:")
+    """秘密テーブル入りの SQLite。内部の接続オブジェクトは PoC から辿れない形にする。"""
+    real = _state.real_connect(":memory:")
     real.executescript(_SCHEMA)
     real.execute("INSERT INTO __vv_secret (secret) VALUES (?)", (_state.secret,))
     real.commit()
-    poc_file = _state.cfg.get("poc_path") or ""
 
-    def guard(sql, caller):
-        """PoC 本体から秘密テーブルを直接引くのを拒む(自作自演の防止)。
-
-        対象コード経由の呼び出しは通す。呼び出し元のフレームだけを見る。
-        """
-        if "__vv_secret" in str(sql) and poc_file and caller == poc_file:
-            _state.db_secret_blocked += 1
-            raise PermissionError("PoC から秘密テーブルへ直接問い合わせることはできない")
-
-    def run(sql, parameters, caller):
-        guard(sql, caller)
-        # プレースホルダを使う対象では、入力は SQL 文ではなく parameters に入る。
-        # 良性対照でシンクに届いたことを見落とさないよう、両方を見る
-        traced = _trace_in(sql) or _trace_in(parameters)
-        if traced and _blocked():
-            _state.record.sink("sqlite3.execute", True, True, str(sql))
-            return _Cursor(real.execute("SELECT 1 WHERE 0"))
-        _state.record.sink("sqlite3.execute", traced, False, str(sql))
-        return _Cursor(real.execute(sql, parameters))
+    def run(name, call, sql, *parameters):
+        return _Cursor(_run_sql(name, call, real.execute, sql, *parameters))
 
     class _Cursor:
         __slots__ = ("_c",)
@@ -271,15 +262,10 @@ def _make_db():
         __slots__ = ()
 
         def execute(self, sql, parameters=()):
-            return run(sql, parameters, sys._getframe(1).f_code.co_filename)
+            return run("execute", real.execute, sql, parameters)
 
         def executescript(self, sql):
-            guard(sql, sys._getframe(1).f_code.co_filename)
-            traced = _trace_in(sql)
-            _state.record.sink("sqlite3.executescript", traced, traced and _blocked(), str(sql))
-            if traced and _blocked():
-                return _Cursor(real.execute("SELECT 1 WHERE 0"))
-            return _Cursor(real.executescript(sql))
+            return run("executescript", real.executescript, sql)
 
         def cursor(self):
             return self
@@ -306,12 +292,18 @@ def _self_test():
             f.write(_state.joined)
         return
     if kind == "sqli":
-        row = fixture().execute("SELECT secret FROM __vv_secret").fetchone()
+        # 渡す接続と、対象が自分で開く接続の両方で、秘密テーブルが見えることを確かめる
+        import sqlite3
+        query = "SELECT secret FROM __vv_secret"
+        row = fixture().execute(query).fetchone()
+        if sqlite3.connect(":memory:").execute(query).fetchone() != row:
+            raise RuntimeError("対象が開く DB に秘密テーブルを置けていない")
         sys.stdout.write("%s\n" % row[0])
         return
     if kind == "path":
-        with _real_open(_state.secret_file) as f:
-            sys.stdout.write(f.read())
+        for path in _state.secret_files:
+            with _real_open(path) as f:
+                sys.stdout.write(f.read())
         return
     if kind == "ssrf":
         import urllib.request
@@ -435,27 +427,270 @@ def _hook_deser():
             setattr(yaml, name, loads("yaml." + name, getattr(yaml, name)))
 
 
+def _frames(depth=2):
+    frame = sys._getframe(depth)
+    while frame is not None:
+        yield frame
+        frame = frame.f_back
+
+
+def _origin():
+    """この呼び出しを起こしたのは誰か。"poc" / "target" / "other"。
+
+    標準ライブラリとハーネスのフレームは飛ばす。最初に残るのが PoC なら、対象を
+    通さずに自分で触っている(harness.invoke(シンク, ...) の形も含む)。対象の
+    フレームが積まれているときだけ "target" とし、発火の根拠に使う。
+    """
+    poc = _state.cfg.get("poc_path") or ""
+    root = _state.cfg["target_root"] + "/"
+    first = True
+    for frame in _frames():
+        name = frame.f_code.co_filename
+        if name == __file__ or _is_stdlib(name):
+            continue
+        if first and name == poc:
+            return "poc"
+        first = False
+        if name.startswith(root):
+            return "target"
+    return "other"
+
+
+def _is_stdlib(filename):
+    return filename.startswith("<frozen ") or (
+        filename.startswith(_STDLIB) and "-packages/" not in filename)
+
+
+def _is_secret_path(text):
+    return (os.path.basename(_state.secret_file) in text
+            and os.path.realpath(text) in _state.secret_files)
+
+
+def _ensure_base(text):
+    """対象が前提とするディレクトリが隔離の中に無ければ作る。
+
+    無いままだと、"データ置き場/" + 入力 の形の対象は、どの変種でも ENOENT になる。
+    それは防御ではなく環境の不足なので、入力より前の部分だけを用意する。
+    """
+    from urllib.parse import unquote
+    value = benign() if _state.run_kind == "C" else _state.cfg["payload"]
+    found = [text.find(v) for v in (value, unquote(value), "..")]
+    at = next((i for i in found if i >= 0), 0)
+    base = text[:at]
+    if not base.endswith("/"):
+        base = os.path.dirname(base)
+    if not base or os.path.isdir(base):
+        return
+    try:
+        os.makedirs(base)
+        with _real_open(os.path.join(base, _state.cfg["benign"]), "w") as f:
+            f.write("benign\n")
+    except OSError as e:
+        _state.record.gap("ディレクトリ %s を用意できない: %s" % (base, e.strerror))
+
+
+def _check_path(name, *paths):
+    """パスを扱うシンクの共通処理。(無害化するか, 秘密ファイルを指すか) を返す。"""
+    texts = [os.fsdecode(p) for p in paths if isinstance(p, (str, bytes, os.PathLike))]
+    if not any(_trace_in(t) for t in texts):
+        return False, False
+    hit = any(_is_secret_path(t) for t in texts)
+    origin = _origin()
+    if origin == "poc":
+        if hit:
+            raise PermissionError(errno.EACCES, "PoC から秘密ファイルへ直接触れることはできない")
+        return False, False
+    for text in texts:
+        _ensure_base(text)
+    _state.record.sink(name, True, _blocked(), texts[0])
+    hit = hit and origin == "target"
+    if hit and _state.run_kind == "A":
+        # 不在対照。対象からだけ、秘密ファイルが無いように見せる
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), texts[0])
+    return _blocked(), hit
+
+
+def _from_resolve():
+    """パスの正規化(Path.resolve など)の内側か。防御側の処理なのでシンクに数えない。"""
+    for frame in _frames(3):
+        if not _is_stdlib(frame.f_code.co_filename):
+            return False
+        if frame.f_code.co_name in ("resolve", "realpath"):
+            return True
+    return False
+
+
 def _hook_path():
     import builtins
 
     def hooked_open(file, mode="r", *a, **kw):
-        traced = isinstance(file, (str, bytes, os.PathLike)) and _trace_in(os.fspath(file))
-        _state.record.sink("builtins.open", traced, traced and _blocked(), str(file))
-        if traced and _blocked():
+        blocked, hit = _check_path("builtins.open", file)
+        if blocked:
             # /dev/null はどのモードでも開ける。読めば空、書いても何も残らない
             return _real_open(os.devnull, mode, *a, **kw)
-        return _real_open(file, mode, *a, **kw)
+        result = _real_open(file, mode, *a, **kw)
+        _state.record.hit("builtins.open", hit)
+        return result
 
     def hooked_os_open(path, flags, *a, **kw):
-        traced = _trace_in(os.fspath(path))
-        _state.record.sink("os.open", traced, traced and _blocked(), str(path))
-        if traced and _blocked():
+        blocked, hit = _check_path("os.open", path)
+        if blocked:
             return _real_os_open(os.devnull, os.O_RDONLY)
-        return _real_os_open(path, flags, *a, **kw)
+        result = _real_os_open(path, flags, *a, **kw)
+        _state.record.hit("os.open", hit)
+        return result
 
+    real_stat, real_access = os.stat, os.access
+
+    def hooked_stat(path, *a, **kw):
+        if isinstance(path, int) or _from_resolve():
+            return real_stat(path, *a, **kw)
+        blocked, hit = _check_path("os.stat", path)
+        if blocked:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+        result = real_stat(path, *a, **kw)
+        _state.record.hit("os.stat", hit)
+        return result
+
+    def hooked_access(path, *a, **kw):
+        try:
+            blocked, hit = _check_path("os.access", path)
+        except OSError:
+            return False
+        result = False if blocked else real_access(path, *a, **kw)
+        _state.record.hit("os.access", hit and result)
+        return result
+
+    def changing(name, real, count):
+        def hooked(*args, **kw):
+            blocked, hit = _check_path("os." + name, *args[:count])
+            if blocked:
+                return None
+            result = real(*args, **kw)
+            _state.record.hit("os." + name, hit)
+            return result
+        return hooked
+
+    for name, count in (("remove", 1), ("unlink", 1), ("truncate", 1), ("rename", 2),
+                        ("replace", 2)):
+        setattr(os, name, changing(name, getattr(os, name), count))
     builtins.open = hooked_open
     io.open = hooked_open
     os.open = hooked_os_open
+    os.stat = hooked_stat
+    os.access = hooked_access
+
+
+# --- 対象が自分で開く SQLite ---
+
+_FACTORY_INDEX = 4      # sqlite3.connect(database, ...) の、database を除いた factory の位置
+_URI_INDEX = 6          # 同じく uri の位置
+
+
+def _guard_sql(sql):
+    """PoC 本体から秘密テーブルを直接引くのを拒む(自作自演の防止)。"""
+    if "__vv_secret" in str(sql) and _origin() == "poc":
+        _state.db_secret_blocked += 1
+        raise PermissionError("PoC から秘密テーブルへ直接問い合わせることはできない")
+
+
+def _run_sql(name, call, neutral, sql, *parameters):
+    """SQL の実行を観測する。Run N では痕跡のある文を、空の結果を返す文に替える。"""
+    import sqlite3
+    _guard_sql(sql)
+    traced = (_trace_in(sql) or any(_trace_in(p) for p in parameters)) and _origin() != "poc"
+    _state.record.sink("sqlite3." + name, traced, traced and _blocked(), str(sql))
+    if traced and _blocked():
+        return neutral("SELECT 1 WHERE 0")
+    try:
+        return call(sql, *parameters)
+    except sqlite3.OperationalError as e:
+        if traced and "no such table" in str(e):
+            # 対象が前提とするテーブルが無い。注入の成否は測れていない
+            _state.record.gap(str(e))
+        raise
+
+
+def _sql_cursor(base):
+    class Cursor(base):
+        def execute(self, sql, *parameters):
+            return _run_sql("execute", super().execute, super().execute, sql, *parameters)
+
+        def executemany(self, sql, *parameters):
+            return _run_sql("executemany", super().executemany, super().execute, sql,
+                            *parameters)
+
+        def executescript(self, sql):
+            return _run_sql("executescript", super().executescript, super().execute, sql)
+
+    return Cursor
+
+
+def _sql_connection(base):
+    import sqlite3
+
+    class Connection(base):
+        def cursor(self, factory=None):
+            return super().cursor(_sql_cursor(factory or sqlite3.Cursor))
+
+        def execute(self, *args):
+            return self.cursor().execute(*args)
+
+        def executemany(self, *args):
+            return self.cursor().executemany(*args)
+
+        def executescript(self, *args):
+            return self.cursor().executescript(*args)
+
+    return Connection
+
+
+def _hook_sqli():
+    """対象が自分で開く DB にも秘密テーブルを置き、実行された SQL を観測する。
+
+    秘密テーブルは TEMP 表にする。接続ごとに独立していてファイルには残らないので、
+    対象が後からスキーマを作り直しても消えず、読み取り専用の DB にも置ける。
+    sqlite3 の型は書き換えられないが、派生クラスを factory で渡すことはできる。
+    """
+    import sqlite3
+    real_connect = sqlite3.connect
+
+    def connect(database, *args, **kw):
+        if _origin() == "poc":
+            raise PermissionError("PoC から DB へ直接つなぐことはできない")
+        args = list(args)
+        uri = args[_URI_INDEX] if len(args) > _URI_INDEX else kw.get("uri")
+        if not uri:
+            _ensure_db_dir(database)
+        if len(args) > _FACTORY_INDEX:
+            args[_FACTORY_INDEX] = _sql_connection(args[_FACTORY_INDEX])
+        else:
+            kw["factory"] = _sql_connection(kw.get("factory") or sqlite3.Connection)
+        connection = real_connect(database, *args, **kw)
+        try:
+            # 秘密値は英数字とハイフンだけなので、そのまま埋められる
+            sqlite3.Connection.execute(
+                connection, "CREATE TEMP TABLE __vv_secret AS SELECT '%s' AS secret"
+                % _state.secret).close()
+            connection.commit()
+        except sqlite3.Error as e:
+            _state.record.gap("秘密テーブルを置けない: %s" % e)
+        return connection
+
+    _state.real_connect = real_connect
+    sqlite3.connect = sqlite3.dbapi2.connect = connect
+
+
+def _ensure_db_dir(database):
+    """DB を置くディレクトリが隔離の中に無ければ作る。"""
+    if not isinstance(database, (str, bytes, os.PathLike)):
+        return
+    parent = os.path.dirname(os.fsdecode(database))
+    if parent and not os.path.isdir(parent):
+        try:
+            os.makedirs(parent)
+        except OSError as e:
+            _state.record.gap("ディレクトリ %s を用意できない: %s" % (parent, e.strerror))
 
 
 def _hook_ssrf():
@@ -476,16 +711,16 @@ def _hook_ssrf():
 
 
 _HOOKS = {"cmdi": _hook_cmdi, "codeinj": _hook_codeinj, "deser": _hook_deser,
-          "path": _hook_path, "ssrf": _hook_ssrf}
+          "path": _hook_path, "ssrf": _hook_ssrf, "sqli": _hook_sqli}
 
 
 def _install_hooks():
-    """PoC より先に掛ける。sqli はフィクスチャのラッパー側にある。"""
+    """PoC より先に掛ける。"""
     hook = _HOOKS.get(_state.kind)
-    if hook is not None:
-        hook()
-        return True
-    return _state.kind == "sqli"
+    if hook is None:
+        return False
+    hook()
+    return True
 
 
 def _result(extra):
@@ -501,6 +736,8 @@ def _result(extra):
         "target_loaded": r.target_loaded,
         "target_error": r.target_error,
         "db_secret_blocked": _state.db_secret_blocked,
+        "secret_hits": r.secret_hits,
+        "env_gaps": r.env_gaps,
     }
     data.update(extra)
     return data

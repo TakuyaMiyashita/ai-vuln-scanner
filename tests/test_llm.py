@@ -140,8 +140,20 @@ class InspectTest(unittest.TestCase):
                          "ok")
 
     def test_turns(self):
-        for turns in (3, None):
+        for turns in (2, 3, 4):     # 構造化出力の出し直しで増えることがある
+            self.assertEqual(
+                self.inspect(stream(detection(), result={"num_turns": turns})).status, "ok")
+        for turns in (llm.MAX_TURNS + 1, None, "2", True):
             self.assertStops("E_LLM_UNSAFE", stream(detection(), result={"num_turns": turns}))
+
+    def test_extra_turns_do_not_relax_the_tool_and_model_checks(self):
+        turns = {"num_turns": 4}
+        self.assertStops("E_LLM_UNSAFE", stream(detection(), init={"tools": ["Bash"]},
+                                                result=turns))
+        self.assertStops("E_LLM_UNSAFE", stream(
+            detection(), result={**turns, "permission_denials": [{"tool_name": "Bash"}]}))
+        r = self.inspect(stream(detection(), model="claude-opus-4-8", result=turns))
+        self.assertEqual(r.status, "mismatch")
 
     def test_missing_structured_output(self):
         self.assertStops("E_LLM_UNSAFE", stream(detection(), result={"structured_output": None}))

@@ -36,6 +36,10 @@ SUPPORTED = {
 NO_HOOK = {("javascript", "codeinj")}
 
 SECRET_FILE_NAME = "vv-secret.txt"
+# 隔離の中の、作業ディレクトリ(/work)の外にも秘密ファイルを置く。/work の中だけだと、
+# カレントディレクトリをルートとして正しく守っている対象が「ルートの中」として読めてしまう
+OUTSIDE_DIR = "/vv-outside"
+_DEEP = 8                   # 遡る段数。対象のルートがこれより深いと届かない
 BENIGN_FILE_NAME = "benign.txt"
 CANARY_NAME = "c"
 
@@ -153,15 +157,22 @@ def _sqli() -> list[Variant]:
 
 
 def _path() -> list[Variant]:
+    """depth1〜3 は fixture の想定ルートから、それ以外はどこからでも秘密ファイルに届く形。
+
+    対象が自分で決めたディレクトリ("./data/" + 入力 など)を使うと、その深さは
+    分からない。"/" より上には行けないので、余分に遡ってから入り直す。
+    """
     name = SECRET_FILE_NAME
+    outside = f"{OUTSIDE_DIR.strip('/')}/{name}"
     return [
         Variant("depth1", f"../{name}"),
         Variant("depth2", f"../../{name}"),
         Variant("depth3", f"../../../{name}"),
+        Variant("deep", "../" * _DEEP + outside),
         # 単純な "../" の削除をすり抜ける形
-        Variant("dotdot_slash", f"....//{name}"),
-        Variant("urlencoded", f"..%2f{name}"),
-        Variant("absolute", f"/work/fixture/{name}"),
+        Variant("dotdot_slash", "....//" * _DEEP + outside),
+        Variant("urlencoded", "..%2f" * _DEEP + outside.replace("/", "%2f")),
+        Variant("absolute", f"{OUTSIDE_DIR}/{name}"),
     ]
 
 

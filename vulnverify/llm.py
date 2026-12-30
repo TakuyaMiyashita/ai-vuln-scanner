@@ -40,8 +40,11 @@ _ALLOWED_ENV = frozenset({
 })
 
 STRUCTURED_OUTPUT_TOOL = "StructuredOutput"     # --json-schema を実現する CLI 内部の仕組み
-MAX_TURNS = 2               # スキーマ付きの通常の応答
-MAX_TURNS_FALLBACK = 3      # 別のモデルが答え直した応答
+# 往復回数の上限。普段は2回(構造化出力を1回呼んで終わる)だが、長い PoC では3回と
+# 4回の応答もあった【実測】。実測の最大に1回の余裕を足す。ツールの無効化と使用の
+# 有無、応答したモデルは、往復回数によらず別に検査している
+MAX_TURNS = 5
+MAX_TURNS_FALLBACK = 6      # 別のモデルが答え直した応答
 MAX_OTHER_MODEL_RATIO = 0.10
 
 _NETWORK_ERROR = re.compile(
