@@ -11,3 +11,15 @@ class ConfigError(ToolError):
 
 class InputError(ToolError):
     """スキャン対象を読めない、または入力上限を超えた。"""
+
+
+class LLMStop(ToolError):
+    """これ以上 LLM を呼んではいけない状態。
+
+    resumable は、上限に達しただけで後から続きを実行できる場合に True。
+    """
+
+    def __init__(self, code: str, message: str, *, resumable: bool = False):
+        super().__init__(message)
+        self.code = code
+        self.resumable = resumable

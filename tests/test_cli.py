@@ -10,8 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from vulnverify import cli, config, ingest
-from vulnverify.errors import ConfigError, InputError
+from vulnverify import cli, config, ingest, llm
+from vulnverify.errors import ConfigError, InputError, LLMStop
 from vulnverify.report import ExitCode, empty_report, exit_code
 
 REPO = Path(__file__).resolve().parent.parent
@@ -68,10 +68,13 @@ class ScanTest(TempDirTest):
             "unverified", "skipped_by_budget"})
 
     def test_nonempty_directory_is_not_reported_as_clean(self):
+        # LLM を呼べなかったら、レポートを出さずにツールエラーにする
         self.write("app.py")
-        code, out, err = self.run_cli("scan", self.src)
+        with mock.patch.object(llm, "find_cli", side_effect=LLMStop("E_CLI_NOT_FOUND", "ない")), \
+                mock.patch.dict(os.environ, {"PATH": "/bin"}, clear=True):
+            code, out, err = self.run_cli("scan", self.src)
         self.assertEqual((code, out), (2, ""))
-        self.assertIn("未実装", err)
+        self.assertIn("ない", err)
 
     def test_out_file(self):
         code, out, _ = self.run_cli("scan", self.src, "--out", "r.json")
@@ -164,7 +167,7 @@ class DryRunTest(TempDirTest):
 
 class UnimplementedCommandTest(TempDirTest):
     def test_honest_failure(self):
-        for argv in (["doctor"], ["bench", "t1"], ["bench", "t2v", "--replay"],
+        for argv in (["bench", "t1"], ["bench", "t2v", "--replay"],
                      ["bench", "t3", "--baselines", "semgrep", "--series", "v0,v1"]):
             with self.subTest(argv):
                 code, out, err = self.run_cli(*argv)

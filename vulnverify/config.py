@@ -35,7 +35,7 @@ DEFAULTS = {
     "allow_weak_isolation": False,
     "llm": "claude-code",
     "model": "claude-sonnet-5-6",
-    "effort": None,
+    "effort": "medium",
     "cache_dir": ".vulnverify/cache",
     "cache_mode": "record",
     "format": "json",
@@ -133,6 +133,23 @@ def find_file(explicit: str | None, target: Path, cwd: Path) -> tuple[Path | Non
     if path.resolve().is_relative_to(target.resolve()):
         return None, (
             f"{path} はスキャン対象の中にあるので読まない。使う場合は --config で明示する"
+        )
+    return path, None
+
+
+def cache_dir(cli: dict, file: dict | None, settings: dict,
+              target: Path) -> tuple[Path | None, str | None]:
+    """記録の置き場所と、利用者への注意書きを返す。
+
+    設定ファイルと同じ理由で、対象の中にある既定の置き場所は使わない。偽の記録
+    (「候補0件」の応答)を置かれると、LLM を呼ばずにそれを結果にしてしまう。
+    """
+    path = Path(settings["cache_dir"])
+    explicit = cli.get("cache_dir") is not None or bool(file and "cache_dir" in file["scan"])
+    if not explicit and path.resolve().is_relative_to(target.resolve()):
+        return None, (
+            f"記録の置き場所 {path} がスキャン対象の中にあるので、記録しない。"
+            f"使う場合は --cache-dir で明示する"
         )
     return path, None
 

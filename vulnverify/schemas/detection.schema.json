@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/vulnverify/detection.schema.json",
+  "title": "DetectionResult",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["unit_id", "candidates", "no_finding_reason"],
+  "properties": {
+    "unit_id": { "type": "string" },
+    "candidates": {
+      "type": "array",
+      "maxItems": 10,
+      "items": { "$ref": "#/$defs/Candidate" }
+    },
+    "no_finding_reason": {
+      "type": ["string", "null"],
+      "description": "候補が0件のときのみ。確認した観点を短く列挙する"
+    }
+  },
+  "$defs": {
+    "Location": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "start_line", "end_line", "symbol", "code_excerpt"],
+      "properties": {
+        "file": { "type": "string" },
+        "start_line": { "type": "integer", "minimum": 1 },
+        "end_line": { "type": "integer", "minimum": 1 },
+        "symbol": { "type": "string", "description": "関数・メソッドの完全修飾名" },
+        "code_excerpt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "description": "該当行の原文。ツール側で実在を照合する"
+        }
+      }
+    },
+    "Candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "vuln_class", "cwe", "title", "sink", "source", "dataflow", "rationale",
+        "missing_or_bypassed_defense", "confidence", "preconditions", "repro_hint"
+      ],
+      "properties": {
+        "vuln_class": {
+          "type": "string",
+          "enum": [
+            "command_injection", "sql_injection", "path_traversal", "code_injection", "ssrf",
+            "insecure_deserialization", "xxe", "open_redirect", "xss_reflected", "redos",
+            "missing_authorization", "idor", "hardcoded_secret", "weak_crypto", "other"
+          ]
+        },
+        "cwe": { "type": "string", "pattern": "^CWE-[0-9]{1,4}$" },
+        "title": { "type": "string", "maxLength": 120 },
+        "sink": { "$ref": "#/$defs/Location" },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "location", "parameter"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "http_param", "http_header", "http_body", "path_param", "cli_arg", "env",
+                "file_content", "function_arg", "db_value", "unknown"
+              ]
+            },
+            "location": { "$ref": "#/$defs/Location" },
+            "parameter": { "type": "string", "description": "攻撃者が制御する引数名・キー名" }
+          }
+        },
+        "dataflow": {
+          "type": "array",
+          "maxItems": 12,
+          "items": { "$ref": "#/$defs/Location" },
+          "description": "source から sink までの中継点(順序付き)"
+        },
+        "rationale": { "type": "string", "maxLength": 800 },
+        "missing_or_bypassed_defense": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "どの防御がない/効かないか。サニタイザが存在する場合はそれが効かない理由"
+        },
+        "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+        "preconditions": {
+          "type": "array",
+          "maxItems": 5,
+          "items": { "type": "string", "maxLength": 200 }
+        },
+        "repro_hint": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["entry_kind", "entry_symbol", "argument_shape"],
+          "properties": {
+            "entry_kind": {
+              "type": "string",
+              "enum": [
+                "function_call", "wsgi_request", "asgi_request", "express_request",
+                "http_handler", "cli_argv", "unknown"
+              ]
+            },
+            "entry_symbol": { "type": "string" },
+            "argument_shape": {
+              "type": "string",
+              "maxLength": 400,
+              "description": "どの引数に入力を入れるか。具体的なペイロードは書かない"
+            },
+            "required_state": { "type": "string", "maxLength": 300 }
+          }
+        }
+      }
+    }
+  }
+}

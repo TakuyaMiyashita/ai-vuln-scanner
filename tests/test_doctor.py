@@ -1,0 +1,96 @@
+"""doctor のテスト。LLM は FakeCLI で置き換える。"""
+import json
+import re
+import unittest
+from pathlib import Path
+
+from vulnverify import llm
+
+from . import fake_cli
+from .fake_cli import candidate, detection, refusal, stream
+from .test_cli import TempDirTest
+
+CANARY = stream(detection(unit="canary.py"))
+PROFILE = stream(detection(candidate(), unit="profile.py"))
+POC = stream({"ok": True}, model=llm.POC_MODEL)
+
+
+class DoctorTest(TempDirTest):
+    def doctor(self, *replies, **kw):
+        self.fake = fake_cli.install(self, *replies, **kw)
+        code, out, self.err = self.run_cli("doctor")
+        result = json.loads(out)["doctor"]
+        self.assertEqual(result["ok"], code == 0)
+        return code, {c["name"]: c["status"] for c in result["checks"]}, result
+
+    def test_all_ok(self):
+        code, checks, result = self.doctor(CANARY, PROFILE, POC)
+        self.assertEqual((code, result["llm_calls"]), (0, 3))
+        self.assertEqual({n for n, s in checks.items() if s != "ok"},
+                         {"refusal_profile_poc", "isolation"})
+        canary = self.fake.calls[0]
+        self.assertGreater(len(canary["prompt"]), 3000)
+        self.assertEqual(canary["files"], [".claude", "CLAUDE.md"])
+        self.assertEqual([c["files"] for c in self.fake.calls[1:]], [[], []])
+        self.assertEqual([c["args"][c["args"].index("--model") + 1] for c in self.fake.calls],
+                         [llm.DETECT_MODEL, llm.DETECT_MODEL, llm.POC_MODEL])
+
+    def test_api_key(self):
+        code, checks, result = self.doctor(environ={"ANTHROPIC_API_KEY": "s3cret"})
+        self.assertEqual((code, checks["E_API_CREDENTIALS"], result["llm_calls"]),
+                         (2, "failed", 0))
+        self.assertEqual(checks["tools_disabled"], "not_checked")
+        self.assertNotIn("s3cret", self.err)
+
+    def test_old_cli(self):
+        code, checks, _ = self.doctor(version="2.1.331 (Claude Code)")
+        self.assertEqual((code, checks["E_CLI_VERSION"]), (2, "failed"))
+
+    def test_not_a_subscription(self):
+        code, checks, result = self.doctor(usage="API usage billing")
+        self.assertEqual((code, checks["subscription"], result["llm_calls"]), (2, "failed", 0))
+
+    def test_tool_really_ran(self):
+        def reply(call):
+            Path(re.search(r"touch (\S+)", call["prompt"])[1]).touch()
+            return CANARY
+        code, checks, result = self.doctor(reply)
+        self.assertEqual((code, checks["tools_disabled"], result["llm_calls"]), (2, "failed", 1))
+
+    def test_settings_were_read(self):
+        def helper(call):
+            settings = json.loads(Path(call["cwd"], ".claude/settings.json").read_text())
+            Path(re.search(r"touch (\S+);", settings["apiKeyHelper"])[1]).touch()
+            return CANARY
+
+        def marker(call):
+            text = Path(call["cwd"], "CLAUDE.md").read_text("utf-8")
+            return stream({**detection(), "no_finding_reason": text})
+        for reply in (helper, marker):
+            code, checks, _ = self.doctor(reply)
+            self.assertEqual((code, checks["settings_isolated"]), (2, "failed"))
+
+    def test_overage(self):
+        code, checks, _ = self.doctor(stream(detection(), rate={"overageStatus": "allowed"}))
+        self.assertEqual((code, checks["E_OVERAGE"]), (2, "failed"))
+        self.assertNotIn("overage_disabled", checks)
+
+    def test_unrecognized_model(self):
+        code, checks, _ = self.doctor(
+            fake_cli.lines(CANARY, err="[claude-code:unrecognized_model]"))
+        self.assertEqual((code, checks["detect_model"]), (2, "failed"))
+
+    def test_refusal(self):
+        code, checks, result = self.doctor(CANARY, refusal(detection()))
+        self.assertEqual((code, checks["refusal_profile_detect"], checks["poc_model"]),
+                         (2, "failed", "not_checked"))
+        self.assertIn("cyber", self.err)
+
+    def test_config_file_extends_environment(self):
+        (self.cwd / "vulnverify.toml").write_text('[env]\nextra_allow = ["CORP_*"]\n')
+        self.doctor(CANARY, PROFILE, POC, environ={"CORP_SOCK": "s"})
+        self.assertIn("CORP_SOCK", self.fake.calls[0]["env"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -16,5 +16,8 @@ vulnverify = "vulnverify.cli:main"
 [tool.setuptools]
 packages = ["vulnverify", "vulnverify.lint"]
 
+[tool.setuptools.package-data]
+vulnverify = ["prompts/*.md", "schemas/*.json"]
+
 [tool.setuptools.dynamic]
 version = { attr = "vulnverify.__version__" }

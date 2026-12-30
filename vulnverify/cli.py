@@ -8,10 +8,14 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__, config, ingest
-from .errors import ToolError
+from . import __version__, config, detect, doctor, ingest, llm
+from . import schema as jsonschema
+from . import units as unitlib
+from .errors import LLMStop, ToolError
 from .estimate import estimate
-from .report import ExitCode, empty_report, exit_code, tool_info
+from .gateway import Gateway
+from .report import (ExitCode, detection_exit_code, detection_report, empty_report, exit_code,
+                     tool_info)
 
 BENCH_SUITES = ("t1", "t2v", "t3")
 
@@ -56,10 +60,12 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--allow-weak-isolation", action="store_true", default=None)
     scan.add_argument("--llm", choices=config.CHOICES["llm"])
     scan.add_argument("--model", help=f"完全なモデル名(既定: {d['model']})")
-    scan.add_argument("--effort")
-    scan.add_argument("--cache-dir", metavar="DIR")
+    scan.add_argument("--effort", help=f"推論の深さ(既定: {d['effort']})")
+    scan.add_argument("--cache-dir", metavar="DIR",
+                      help=f"LLM の応答の記録の置き場所(既定: {d['cache_dir']})")
     scan.add_argument("--cache-mode", choices=config.CHOICES["cache_mode"])
-    scan.add_argument("--resume", action="store_true")
+    scan.add_argument("--resume", action="store_true",
+                      help="途中で止まった実行の続き(記録があれば既定で再利用するので、省略できる)")
     scan.add_argument("--format", choices=config.CHOICES["format"])
     scan.add_argument("--out", metavar="FILE", help="結果の書き出し先(既定: 標準出力)")
     scan.add_argument("--no-verify", action="store_true", default=None, help="検出のみ")
@@ -67,8 +73,13 @@ def build_parser() -> argparse.ArgumentParser:
                       help="呼び出し回数とAPI換算額の見込みだけを出す")
     scan.set_defaults(func=cmd_scan)
 
-    doctor = sub.add_parser("doctor", help="実行環境の自己診断(未実装)", allow_abbrev=False)
-    doctor.set_defaults(func=cmd_doctor)
+    doc = sub.add_parser("doctor", help="実行環境の自己診断(LLMを最大3回呼ぶ)",
+                         allow_abbrev=False)
+    doc.add_argument("--config", metavar="FILE",
+                     help=f"設定ファイル(既定: カレントディレクトリの {config.CONFIG_NAME})")
+    doc.add_argument("--model", help=f"検出段のモデル(既定: {d['model']})")
+    doc.add_argument("--effort", help=f"推論の深さ(既定: {d['effort']})")
+    doc.set_defaults(func=cmd_doctor)
 
     bench = sub.add_parser("bench", help="評価スイートの実行(未実装)", allow_abbrev=False)
     bench.add_argument("suite", choices=BENCH_SUITES)
@@ -102,7 +113,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
     path, warning = config.find_file(args.config, target, Path.cwd())
     if warning:
         _note(warning)
-    settings = config.merge(vars(args), config.load_file(path) if path else None)
+    file = config.load_file(path) if path else None
+    settings = config.merge(vars(args), file)
 
     inv = ingest.collect(target, lang=settings["lang"], include=settings["include"],
                          include_tests=settings["include_tests"])
@@ -119,19 +131,65 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
     if settings["format"] != "json":
         raise ToolError(f"--format {settings['format']} は未実装(json のみ)")
-    if inv.files:
-        # 解析していないのに「候補0」のレポートを出すと、問題なしと読まれる
-        raise ToolError(
-            f"検出段は未実装のため、{len(inv.files)}件のソースファイルを解析できない。"
-            f"見積もりだけなら --dry-run を使う"
-        )
-    report = empty_report(settings, started_at=started_at, duration_s=time.monotonic() - t0)
+    units = unitlib.build(inv)
+    if not units:
+        report = empty_report(settings, started_at=started_at, duration_s=time.monotonic() - t0)
+        _emit(report, args.out)
+        return exit_code(report)
+
+    gateway = _gateway(settings, vars(args), file, target)
+    result = detect.run(units, settings["classes"], gateway, _note)
+    report = detection_report(settings, result, gateway, units=len(units),
+                              started_at=started_at, duration_s=time.monotonic() - t0)
     _emit(report, args.out)
-    return exit_code(report)
+    _summarize(report, result.stopped)
+    return detection_exit_code(report, result.stopped)
+
+
+def _gateway(settings: dict, cli: dict, file: dict | None, target: Path) -> Gateway:
+    replay = "replay" in (settings["llm"], settings["cache_mode"])
+    refresh = settings["cache_mode"] == "refresh"
+    if replay and refresh:
+        raise ToolError("--llm replay と --cache-mode refresh は同時に使えない")
+    cache_dir, warning = config.cache_dir(cli, file, settings, target)
+    if warning:
+        _note(warning)
+    backend = None
+    if not replay:
+        backend = llm.ClaudeCLI(effort=settings["effort"], system_prompt=detect.SYSTEM_PROMPT,
+                                extra_allow=settings["env_extra_allow"])
+        backend.version()
+    return Gateway(
+        backend, model=settings["model"], effort=settings["effort"],
+        system_prompt=detect.SYSTEM_PROMPT, schema=jsonschema.load(detect.SCHEMA_NAME),
+        # 過去の実行での呼び出しは数えていないので、時間枠の上限も1回の実行に当てる
+        max_calls=min(settings[k] for k in
+                      ("max_llm_calls", "max_calls_per_window", "max_calls_per_week")),
+        budget_usd=settings["budget_usd"], cache_dir=cache_dir, refresh=refresh)
+
+
+def _summarize(report: dict, stopped: LLMStop | None) -> None:
+    summary, diagnostics = report["summary"], report["diagnostics"]
+    if stopped:
+        _note(f"途中で止めた({stopped.code}): {stopped}")
+    if diagnostics["unanalyzed"]:
+        _note(f"未解析: {summary['units']}単位のうち{len(diagnostics['unanalyzed'])}単位。"
+              f"この部分に問題がないとは言えない")
+    if report["findings"]:
+        _note(f"未検証の候補: {len(report['findings'])}件。実行による検証をしていないので、"
+              f"脆弱性とは限らない")
+        if diagnostics["verification"] == "not_implemented":
+            _note("検証段(PoC生成、隔離実行、判定)は未実装。検出だけでよければ --no-verify を付ける")
+    elif not diagnostics["unanalyzed"]:
+        _note("候補0件。脆弱性がないことの証明ではない")
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    raise ToolError("doctor は未実装。環境の診断は何も行っていない")
+    path = Path(args.config) if args.config else Path.cwd() / config.CONFIG_NAME
+    file = config.load_file(path) if args.config or path.is_file() else None
+    result = doctor.run(config.merge(vars(args), file), _note)
+    _emit({"tool": tool_info(), "doctor": result}, None)
+    return ExitCode.OK if result["ok"] else ExitCode.TOOL_ERROR
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
