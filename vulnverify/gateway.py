@@ -16,6 +16,10 @@ from .units import tokens
 _CACHE_FORMAT = 1
 _STATUSES = ("ok", "refusal", "mismatch", "schema")
 
+# fork / absorb で引き継ぐ値。検出段と PoC生成段で上限と使用量を合算するため
+_COUNTERS = ("calls", "cache_hits", "cost_usd", "tokens_in", "tokens_out",
+             "in_chars", "out_chars", "duration_ms")
+
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -39,6 +43,36 @@ class Gateway:
         self.models: set[str] = set()
         self.versions: set[str] = set()
         self.utilization: dict = {}
+        # 見積もりに使う単価と出力トークン数。段ごとに差し替える
+        self.price, self.out_tokens = PRICES.get(model), DETECT_OUT_TOKENS
+
+    def fork(self, *, model: str, schema: dict, price=None, out_tokens=None) -> "Gateway":
+        """別のモデル・スキーマで呼ぶ子を作る。上限と使用量は引き継ぐ。
+
+        段をまたいで回数と換算額を合算するため。記録/再生のキャッシュキーには
+        モデルとスキーマが入っているので、両段の記録が混ざることはない。
+        """
+        child = Gateway(self.backend, model=model, effort=self.effort,
+                        system_prompt=self.system_prompt, schema=schema,
+                        max_calls=self.max_calls, budget_usd=self.budget_usd,
+                        cache_dir=self.cache_dir, refresh=self.refresh)
+        for name in _COUNTERS:
+            setattr(child, name, getattr(self, name))
+        child.cost_estimated = self.cost_estimated
+        child.models, child.versions = set(self.models), set(self.versions)
+        child.utilization = self.utilization
+        child.price = PRICES.get(model) if price is None else price
+        child.out_tokens = self.out_tokens if out_tokens is None else out_tokens
+        return child
+
+    def absorb(self, child: "Gateway") -> None:
+        """子の使用量を取り込む。子は親の値から数え始めているので代入する。"""
+        for name in _COUNTERS:
+            setattr(self, name, getattr(child, name))
+        self.cost_estimated = self.cost_estimated or child.cost_estimated
+        self.models |= child.models
+        self.versions |= child.versions
+        self.utilization = child.utilization or self.utilization
 
     def complete(self, prompt: str, check) -> Response:
         """check(data) は、スキーマでは表せない違反の一覧を返す関数。
@@ -113,10 +147,9 @@ class Gateway:
 
     def _estimate(self, prompt: str) -> float:
         # 単価を持たないモデルは事前に見積もれない。呼び出し後の実績だけで判定する
-        price = PRICES.get(self.model)
-        if price is None:
+        if self.price is None:
             return 0.0
-        return usd(tokens(prompt) + CLI_OVERHEAD_TOKENS, DETECT_OUT_TOKENS, price)
+        return usd(tokens(prompt) + CLI_OVERHEAD_TOKENS, self.out_tokens, self.price)
 
     def _cache_path(self, prompt: str, kind: str) -> Path | None:
         if self.cache_dir is None:

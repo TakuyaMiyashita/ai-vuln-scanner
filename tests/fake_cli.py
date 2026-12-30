@@ -8,6 +8,7 @@ from unittest import mock
 from vulnverify import llm
 
 MODEL = llm.DETECT_MODEL
+POC_MODEL = llm.POC_MODEL
 USAGE_TEXT = ("You are currently using your subscription to power your Claude Code usage\n\n"
               "Current session: 12% used · resets 4pm\nCurrent week (all models): 3% used\n")
 
@@ -32,6 +33,13 @@ def candidate(**over):
 def detection(*candidates, unit="app.py"):
     return {"unit_id": unit, "candidates": list(candidates),
             "no_finding_reason": None if candidates else "確認した"}
+
+
+def poc(source, *, candidate_id="VV-0001", entry_kind="function_call", model=POC_MODEL, **over):
+    """PoC生成段の応答。PoC生成は検出段と別のモデルで呼ぶので、既定を合わせる。"""
+    return stream({"candidate_id": candidate_id, "entry_kind": entry_kind,
+                   "poc_source": source, "setup_notes": "",
+                   "expected_sink_args_contain_payload": True, **over}, model=model)
 
 
 def model_usage(out=100, canonical=MODEL):

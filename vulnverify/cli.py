@@ -8,14 +8,14 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__, config, detect, doctor, ingest, llm
+from . import __version__, config, detect, doctor, ingest, llm, sandbox, verify
 from . import schema as jsonschema
 from . import units as unitlib
 from .errors import LLMStop, ToolError
 from .estimate import estimate
 from .gateway import Gateway
-from .report import (ExitCode, detection_exit_code, detection_report, empty_report, exit_code,
-                     tool_info)
+from .report import (ExitCode, detection_report, empty_report, exit_code, scan_exit_code,
+                     tool_info, with_ids)
 
 BENCH_SUITES = ("t1", "t2v", "t3")
 
@@ -59,7 +59,10 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--isolation", choices=config.CHOICES["isolation"])
     scan.add_argument("--allow-weak-isolation", action="store_true", default=None)
     scan.add_argument("--llm", choices=config.CHOICES["llm"])
-    scan.add_argument("--model", help=f"完全なモデル名(既定: {d['model']})")
+    scan.add_argument("--model", help=f"検出段のモデル(既定: {d['model']})")
+    scan.add_argument("--poc-model", help=f"PoC生成段のモデル(既定: {d['poc_model']})")
+    scan.add_argument("--max-poc-attempts", type=int, metavar="N",
+                      help=f"1候補あたりのPoC生成回数(既定: {d['max_poc_attempts']})")
     scan.add_argument("--effort", help=f"推論の深さ(既定: {d['effort']})")
     scan.add_argument("--cache-dir", metavar="DIR",
                       help=f"LLM の応答の記録の置き場所(既定: {d['cache_dir']})")
@@ -78,6 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     doc.add_argument("--config", metavar="FILE",
                      help=f"設定ファイル(既定: カレントディレクトリの {config.CONFIG_NAME})")
     doc.add_argument("--model", help=f"検出段のモデル(既定: {d['model']})")
+    doc.add_argument("--poc-model", help=f"PoC生成段のモデル(既定: {d['poc_model']})")
     doc.add_argument("--effort", help=f"推論の深さ(既定: {d['effort']})")
     doc.set_defaults(func=cmd_doctor)
 
@@ -116,6 +120,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
     file = config.load_file(path) if path else None
     settings = config.merge(vars(args), file)
 
+    # 未実装の出力形式は、--dry-run でも黙って json にせずエラーにする
+    if settings["format"] != "json":
+        raise ToolError(f"--format {settings['format']} は未実装(json のみ)")
+
     inv = ingest.collect(target, lang=settings["lang"], include=settings["include"],
                          include_tests=settings["include_tests"])
     if inv.excluded_dirs:
@@ -129,8 +137,6 @@ def cmd_scan(args: argparse.Namespace) -> int:
         _emit({"tool": tool_info(), "dry_run": True, "estimate": estimate(inv, settings)}, args.out)
         return ExitCode.OK
 
-    if settings["format"] != "json":
-        raise ToolError(f"--format {settings['format']} は未実装(json のみ)")
     units = unitlib.build(inv)
     if not units:
         report = empty_report(settings, started_at=started_at, duration_s=time.monotonic() - t0)
@@ -139,11 +145,23 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
     gateway = _gateway(settings, vars(args), file, target)
     result = detect.run(units, settings["classes"], gateway, _note)
+
+    verified, isolation, reason, stopped = None, None, "", result.stopped
+    # 候補0件なら隔離プローブも PoC生成も行わない
+    if not settings["no_verify"] and result.findings:
+        isolation, reason = sandbox.probe(settings["isolation"])
+        if isolation is None:
+            _note(f"隔離が使えないので検証しない(全候補を判定不能にする): {reason}")
+        v = verify.run(with_ids(result.findings), {u.id: u for u in units}, inv, gateway,
+                       settings, isolation, _note, reason)
+        verified, stopped = v.items, stopped or v.stopped
+
     report = detection_report(settings, result, gateway, units=len(units),
-                              started_at=started_at, duration_s=time.monotonic() - t0)
+                              started_at=started_at, duration_s=time.monotonic() - t0,
+                              verified=verified, isolation=isolation, isolation_reason=reason)
     _emit(report, args.out)
-    _summarize(report, result.stopped)
-    return detection_exit_code(report, result.stopped)
+    _summarize(report, stopped)
+    return scan_exit_code(report, stopped)
 
 
 def _gateway(settings: dict, cli: dict, file: dict | None, target: Path) -> Gateway:
@@ -175,11 +193,16 @@ def _summarize(report: dict, stopped: LLMStop | None) -> None:
     if diagnostics["unanalyzed"]:
         _note(f"未解析: {summary['units']}単位のうち{len(diagnostics['unanalyzed'])}単位。"
               f"この部分に問題がないとは言えない")
-    if report["findings"]:
+    if report["findings"] and diagnostics["verification"] == "disabled":
         _note(f"未検証の候補: {len(report['findings'])}件。実行による検証をしていないので、"
               f"脆弱性とは限らない")
-        if diagnostics["verification"] == "not_implemented":
-            _note("検証段(PoC生成、隔離実行、判定)は未実装。検出だけでよければ --no-verify を付ける")
+    elif report["findings"]:
+        v = summary["verified"]
+        _note(f"検証: 再現 {v['REPRODUCED']}件、再現せず {v['NOT_REPRODUCED']}件、"
+              f"判定不能 {v['INCONCLUSIVE']}件、未検証 {summary['skipped_by_budget']}件")
+        if v["NOT_REPRODUCED"]:
+            _note("「再現せず」は、試した入力形状と変種では再現しなかったという意味で、"
+                  "脆弱性がないことの証明ではない")
     elif not diagnostics["unanalyzed"]:
         _note("候補0件。脆弱性がないことの証明ではない")
 

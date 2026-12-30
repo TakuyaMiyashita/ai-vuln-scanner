@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/vulnverify/poc.schema.json",
+  "title": "PocDraft",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "candidate_id", "entry_kind", "poc_source", "setup_notes",
+    "expected_sink_args_contain_payload"
+  ],
+  "properties": {
+    "candidate_id": { "type": "string" },
+    "entry_kind": {
+      "type": "string",
+      "enum": [
+        "function_call", "wsgi_request", "asgi_request", "express_request",
+        "http_handler", "cli_argv", "unknown"
+      ]
+    },
+    "poc_source": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 12000,
+      "description": "ハーネスAPIのみを使ったPoC本体。対象を読み込んで呼ぶだけ"
+    },
+    "setup_notes": { "type": "string", "maxLength": 500 },
+    "expected_sink_args_contain_payload": {
+      "type": "boolean",
+      "description": "ペイロードが無加工でシンク引数に届く想定か(エンコードされる想定ならfalse)"
+    },
+    "payload_variants": {
+      "type": "array",
+      "maxItems": 3,
+      "items": {
+        "type": "string",
+        "enum": ["plain", "quote_break", "encoding_bypass", "path_normalization_bypass"]
+      },
+      "description": "記録するだけ。実行はクラスごとの全変種を流す"
+    }
+  }
+}

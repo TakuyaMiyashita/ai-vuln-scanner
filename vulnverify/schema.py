@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 _DIR = Path(__file__).parent / "schemas"
-_TYPES = {"object": dict, "array": list, "string": str, "null": type(None)}
+_TYPES = {"object": dict, "array": list, "string": str, "null": type(None), "boolean": bool}
 _KEYWORDS = frozenset({
     "$schema", "$id", "$defs", "$ref", "title", "description", "type", "enum", "required",
     "properties", "additionalProperties", "items", "maxItems", "minLength", "maxLength",

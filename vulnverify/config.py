@@ -35,6 +35,8 @@ DEFAULTS = {
     "allow_weak_isolation": False,
     "llm": "claude-code",
     "model": "claude-sonnet-5-6",
+    "poc_model": "claude-sonnet-5",
+    "max_poc_attempts": 3,
     "effort": "medium",
     "cache_dir": ".vulnverify/cache",
     "cache_mode": "record",
@@ -51,7 +53,8 @@ CHOICES = {
     "format": ("json", "sarif", "md"),
 }
 
-_COUNTS = ("max_candidates", "max_llm_calls", "max_calls_per_window", "max_calls_per_week")
+_COUNTS = ("max_candidates", "max_llm_calls", "max_calls_per_window", "max_calls_per_week",
+           "max_poc_attempts")
 _FLAGS = ("allow_weak_isolation", "no_verify", "include_tests")
 
 
@@ -65,8 +68,10 @@ def _check(key: str, value):
         if value not in CHOICES[key]:
             raise ConfigError(f"{key}: {value!r} は使えない({' | '.join(CHOICES[key])})")
     elif key in _COUNTS:
-        if type(value) is not int or value < 0:
-            raise ConfigError(f"{key}: 0以上の整数が必要({value!r})")
+        # PoC生成は1候補につき最低1回必要。0 だと試行が1度も回らない
+        least = 1 if key == "max_poc_attempts" else 0
+        if type(value) is not int or value < least:
+            raise ConfigError(f"{key}: {least}以上の整数が必要({value!r})")
     elif key in _FLAGS:
         if type(value) is not bool:
             raise ConfigError(f"{key}: true/false が必要({value!r})")

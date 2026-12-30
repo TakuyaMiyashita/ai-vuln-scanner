@@ -17,7 +17,8 @@ vulnverify = "vulnverify.cli:main"
 packages = ["vulnverify", "vulnverify.lint"]
 
 [tool.setuptools.package-data]
-vulnverify = ["prompts/*.md", "schemas/*.json"]
+# runtime は隔離の中で動かす実ファイル。実行時に作業ディレクトリへコピーする
+vulnverify = ["prompts/*.md", "schemas/*.json", "runtime/*.py", "runtime/*.mjs"]
 
 [tool.setuptools.dynamic]
 version = { attr = "vulnverify.__version__" }

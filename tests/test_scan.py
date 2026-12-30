@@ -1,8 +1,9 @@
 """検出段を scan から通すテスト。LLM は FakeCLI で置き換える。"""
 import json
 import unittest
+from unittest import mock
 
-from vulnverify import detect, units
+from vulnverify import detect, sandbox, units
 from vulnverify.ingest import SourceFile
 
 from . import fake_cli
@@ -13,33 +14,52 @@ APP = 'def f(a):\n    os.system("x " + a)\n    return a\n'
 
 
 class ScanTestCase(TempDirTest):
-    def scan(self, *extra, replies=(), files=(("app.py", APP),), **kw):
+    def no_isolation(self, reason="テストでは隔離を使わない"):
+        """隔離が使えない環境として走らせる。PoC生成のLLM呼び出しも起きない。"""
+        patch = mock.patch.object(sandbox, "probe", return_value=(None, reason))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def scan(self, *extra, replies=(), files=(("app.py", APP),), isolation=False, **kw):
         for name, text in files:
             self.write(name, text)
         self.fake = fake_cli.install(self, *replies, **kw)
+        if not isolation:
+            self.no_isolation()
         code, out, self.err = self.run_cli("scan", self.src, *extra)
         return code, json.loads(out) if out else None
 
 
 class ResultTest(ScanTestCase):
     def test_unverified_candidate(self):
-        for extra, code, reason in (((), 2, "E_VERIFY_NOT_IMPLEMENTED"),
-                                    (("--no-verify", "--cache-mode", "refresh"), 0,
-                                     "E_VERIFY_DISABLED")):
-            with self.subTest(extra):
-                got, report = self.scan(*extra, replies=[stream(detection(candidate()))])
-                self.assertEqual(got, code)
-                self.assertIn("未検証", self.err)
-                finding, = report["findings"]
-                self.assertEqual((finding["id"], finding["status"], finding["reason_code"]),
-                                 ("VV-0001", "UNVERIFIED", reason))
-                self.assertEqual(finding["candidate"]["sink"]["start_line"], 2)
-                self.assertEqual(report["summary"]["unverified"], 1)
-                self.assertEqual(report["summary"]["verified"],
-                                 {"REPRODUCED": 0, "NOT_REPRODUCED": 0, "INCONCLUSIVE": 0})
-                self.assertEqual(report["run"]["llm_calls"], 1)
-                self.assertEqual(report["run"]["models_observed"], [fake_cli.MODEL])
-                self.assertEqual(report["run"]["cost_equiv_usd"]["high"], 0.01)
+        got, report = self.scan("--no-verify", replies=[stream(detection(candidate()))])
+        self.assertEqual(got, 0)
+        self.assertIn("未検証", self.err)
+        finding, = report["findings"]
+        self.assertEqual((finding["id"], finding["status"], finding["reason_code"]),
+                         ("VV-0001", "UNVERIFIED", "E_VERIFY_DISABLED"))
+        self.assertEqual(finding["candidate"]["sink"]["start_line"], 2)
+        self.assertEqual(report["summary"]["unverified"], 1)
+        self.assertEqual(report["summary"]["verified"],
+                         {"REPRODUCED": 0, "NOT_REPRODUCED": 0, "INCONCLUSIVE": 0})
+        self.assertEqual(report["run"]["llm_calls"], 1)
+        self.assertEqual(report["run"]["models_observed"], [fake_cli.MODEL])
+        self.assertEqual(report["run"]["cost_equiv_usd"]["high"], 0.01)
+        self.assertIsNone(report["run"]["prompt_templates"]["poc"])
+
+    def test_without_isolation_nothing_is_executed(self):
+        """隔離が使えなければ全候補を判定不能にし、PoC生成のLLMも呼ばない。"""
+        with mock.patch.object(sandbox, "run") as run:
+            got, report = self.scan(replies=[stream(detection(candidate()))])
+        run.assert_not_called()         # 対象コードもPoCも一切動かさない
+        finding, = report["findings"]
+        self.assertEqual((got, finding["status"], finding["reason_code"]),
+                         (0, "INCONCLUSIVE", "E_ISOLATION_UNAVAILABLE"))
+        self.assertEqual(len(self.fake.calls), 1)       # 検出段の1回だけ
+        self.assertEqual(report["summary"]["verified"]["INCONCLUSIVE"], 1)
+        isolation = report["diagnostics"]["isolation"]
+        self.assertEqual((isolation["available"], isolation["level"]), (False, None))
+        self.assertIn("隔離", self.err)
 
     def test_no_candidates(self):
         code, report = self.scan(replies=[stream(detection())])
@@ -70,7 +90,8 @@ class ResultTest(ScanTestCase):
         _, report = self.scan("--max-candidates", 1,
                               replies=[stream(detection(second, candidate()))])
         self.assertEqual([(f["status"], f["candidate"]["confidence"])
-                          for f in report["findings"]], [("UNVERIFIED", "high"), ("SKIPPED", "low")])
+                          for f in report["findings"]],
+                         [("INCONCLUSIVE", "high"), ("SKIPPED", "low")])
         self.assertEqual(report["summary"]["skipped_by_budget"], 1)
 
     def test_api_key_refuses_before_any_call(self):

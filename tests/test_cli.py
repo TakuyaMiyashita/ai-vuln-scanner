@@ -59,7 +59,8 @@ class ScanTest(TempDirTest):
         self.assertEqual(report["summary"]["candidates_raw"], 0)
         self.assertEqual(report["findings"], [])
         self.assertEqual(set(report["run"]), {
-            "backend", "backend_version", "model_requested", "models_observed",
+            "backend", "backend_version", "model_requested", "poc_model_requested",
+            "models_observed",
             "isolation_level", "llm_calls", "max_llm_calls", "budget_usd_equiv", "usage_source",
             "tokens", "proxies", "cost_equiv_usd", "actual_spend", "prompt_templates",
             "started_at", "duration_s"})

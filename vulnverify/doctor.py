@@ -1,7 +1,8 @@
 """実行環境の自己診断。LLM は最大3回呼ぶ。
 
 1回の呼び出しで複数の項目を確かめ、サブスクリプションの枠をなるべく使わない。
-どれかが失敗したら、残りの呼び出しは行わない。
+どれかが失敗したら、残りの呼び出しは行わない。隔離の自己診断は LLM を使わないので、
+LLM 側が失敗しても必ず行う。
 """
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import shlex
 import tempfile
 from pathlib import Path
 
-from . import detect, llm
+from . import detect, llm, sandbox
 from . import schema as jsonschema
 from .errors import LLMStop, ToolError
 from .units import Unit
@@ -160,14 +161,32 @@ def _refusal_profile(cli, checks: _Checks, model: str, schema: dict) -> llm.Resp
     return r
 
 
-def _poc_model(cli, checks: _Checks) -> llm.Response:
+def _poc_model(cli, checks: _Checks, model: str) -> llm.Response:
     schema = {"type": "object", "additionalProperties": False, "required": ["ok"],
               "properties": {"ok": {"type": "boolean"}}}
-    r = cli.complete('{"ok": true} を返すこと。', model=llm.POC_MODEL, schema=schema)
+    r = cli.complete('{"ok": true} を返すこと。', model=model, schema=schema)
     checks.add("poc_model", r.status == "ok",
-               f"{llm.POC_MODEL} が応答した" if r.status == "ok"
-               else f"{llm.POC_MODEL} の応答を確認できない({r.status}: {_reason(r)})")
+               f"{model} が応答した" if r.status == "ok"
+               else f"{model} の応答を確認できない({r.status}: {_reason(r)})")
     return r
+
+
+def _isolation(settings: dict, checks: _Checks) -> None:
+    """隔離の自己診断。設定したつもりで済ませず、隔離の中から実際に確かめる。
+
+    検証段は隔離の中でしか実行しないので、隔離が使えなければ doctor は失敗にする。
+    """
+    isolation, reason = sandbox.probe(settings["isolation"])
+    if isolation is None:
+        checks.add("isolation", False, reason)
+        checks.add("isolation_node", None, "隔離が使えないので確かめていない")
+        return
+    checks.add("isolation", True, (
+        f"{isolation.level} の隔離の中で Python {isolation.probes.get('python_version')} が動き、"
+        f"{'、'.join(sandbox.REQUIRED_PROBES)} を隔離の中から確認した"))
+    checks.add("isolation_node", True if isolation.node else None,
+               "隔離の中で node が動いた" if isolation.node else
+               "隔離の中で node が動かないので、JavaScript と TypeScript は検証できない")
 
 
 def run(settings: dict, report=lambda message: None) -> dict:
@@ -186,7 +205,7 @@ def run(settings: dict, report=lambda message: None) -> dict:
 
         for step in (lambda: _canary(cli, checks, model, schema),
                      lambda: _refusal_profile(cli, checks, model, schema),
-                     lambda: _poc_model(cli, checks)):
+                     lambda: _poc_model(cli, checks, settings["poc_model"])):
             if checks.failed:
                 break
             calls += 1
@@ -200,8 +219,11 @@ def run(settings: dict, report=lambda message: None) -> dict:
     for name in ("subscription", "tools_disabled", "refusal_profile_detect", "poc_model"):
         if name not in done:
             checks.add(name, None, "前の項目が失敗したため確かめていない")
-    checks.add("refusal_profile_poc", None, "PoC 生成が未実装のため確かめていない")
-    checks.add("isolation", None, "隔離実行が未実装のため確かめていない")
+    _isolation(settings, checks)
+    # 代表クラスで PoC を起草させると、1回の doctor で使う枠が大きく増える。
+    # 確かめていないことを確かめたことにはしない
+    checks.add("refusal_profile_poc", None,
+               "代表クラスでのPoC生成は doctor では確かめていない")
     return {
         "ok": not checks.failed,
         "checks": checks.items,
